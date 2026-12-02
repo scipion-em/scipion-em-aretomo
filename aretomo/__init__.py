@@ -88,7 +88,8 @@ class Plugin(pwem.Plugin):
             f'rm {MAKEFILE11} && '  # remove the original makefile
             f'mv {fixedMakeFile} {join(aretomoHome, MAKEFILE11)} && '  # move the fixed makefile to the installation folder
             f'{cls.__findNvccHostCompiler(cudaHome)} && '
-            f'make exe -f {MAKEFILE11} CUDAHOME={cudaHome} NVCC_CCBIN="$NVCC_CCBIN" && '
+            f'{cls.__findCudaArch(cudaHome)} && '
+            f'make exe -f {MAKEFILE11} CUDAHOME={cudaHome} NVCC_CCBIN="$NVCC_CCBIN" CUDA_ARCH="$CUDA_ARCH" && '
             f'touch {ARETOMO_INSTALLED}'
         ]
 
@@ -121,6 +122,29 @@ class Plugin(pwem.Plugin):
                 f'done; '
                 f'rm -f {probe}.cu {probe}.o; '
                 f'echo "Host compiler for nvcc: ${{NVCC_CCBIN:-default g++ (unsupported compiler allowed)}}"; }}')
+
+    @staticmethod
+    def __findCudaArch(cudaHome: str) -> str:
+        """
+        Shell command setting CUDA_ARCH, the GPU architectures to build for: -arch=all-major when this nvcc
+        knows it (CUDA 11.5 or later); with an older one (e.g. CUDA 11.4), the same set written by hand from
+        the major architectures it lists (compute_50, 60, 70, 80...), plus the code of the last one for newer
+        GPUs. A binary built for a major architecture also runs on its minor ones (sm_70 on a 7.5 GPU).
+        """
+        nvcc = f'{cudaHome}/bin/nvcc'
+        probe = 'aretomo_arch_probe'
+        host = '$( [ -n "$NVCC_CCBIN" ] && echo "-ccbin $NVCC_CCBIN" || echo "--allow-unsupported-compiler" )'
+        return (f'{{ printf "int main(){{return 0;}}\\n" > {probe}.cu && '
+                f'CUDA_ARCH="-arch=all-major" && '
+                f'if ! {nvcc} {host} -arch=all-major -c {probe}.cu -o {probe}.o > /dev/null 2>&1; then '
+                f'CUDA_ARCH="" && LAST="" && '
+                f'for a in $({nvcc} --list-gpu-arch 2>/dev/null | grep -E "^compute_[0-9]+0$"); do '
+                f'CUDA_ARCH="$CUDA_ARCH -gencode arch=$a,code=sm_${{a#compute_}}" && LAST=$a; '
+                f'done; '
+                f'[ -n "$LAST" ] && CUDA_ARCH="$CUDA_ARCH -gencode arch=$LAST,code=$LAST"; '
+                f'fi; '
+                f'rm -f {probe}.cu {probe}.o; '
+                f'echo "GPU architectures for nvcc: ${{CUDA_ARCH:-nvcc default}}"; }}')
 
     @classmethod
     def __createFatBinaryMakeFile(cls) -> str:
@@ -314,7 +338,9 @@ class Plugin(pwem.Plugin):
             "# NVCC flags. \n"
             "# -arch=all-major automatically generates the Fat Binary without manually specifying architectures.\n"
             "# -Xcompiler -fPIC passes the position-independent flag to the host compiler.\n"
-            "CUFLAG = -Xptxas -dlcm=ca -O2 -arch=all-major -Xcompiler -fPIC\n"
+            "# CUDA_ARCH is given at installation time: -arch=all-major needs CUDA 11.5 or later.\n"
+            "CUDA_ARCH ?= -arch=all-major\n"
+            "CUFLAG = -Xptxas -dlcm=ca -O2 $(CUDA_ARCH) -Xcompiler -fPIC\n"
             "\n"
             "#------------------------------------------\n"
             "cuda: $(CUCPPS)\n"
