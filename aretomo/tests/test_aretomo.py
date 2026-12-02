@@ -35,6 +35,16 @@ from tomo.objects import SetOfTiltSeries, SetOfCTFTomoSeries, TiltSeries, SetOfT
 from tomo.protocols import ProtImportTs
 from tomo.tests import RE4_STA_TUTO, DataSetRe4STATuto
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+import json
+import os
+from unittest import mock
+
+import mrcfile
+import pyworkflow.protocol.constants as cons
+from pyworkflow.protocol.protocol import FunctionStep
+from tomo.tests.protocol_test_utils import SyntheticInputsTest, countReads, HiddenItems
+from ..convert.convert import readAlnFile, writeAlnFile
+from ..protocols import protocol_aretomo
 from . import DataSetEmpiar10453, EMDB_10453, TS_079, TS_145
 from ..protocols.protocol_aretomo import (ProtAreTomoAlignRecon, OUT_TS, OUT_TOMO,
                                           OUT_CTFS)
@@ -457,3 +467,181 @@ class TestAretomo2OnlyRec(TestBaseCentralizedLayer):
         tomoSet = self._runAreTomoRec(tsWithAlignment, eV=True)
         # Check the results
         self._checkResults(tomoSet)
+
+
+class TestAreTomo2Streaming(SyntheticInputsTest):
+    """Streaming contracts of the AreTomo2 protocol, without running AreTomo2.
+
+    The generator runs on a real project with real Sets, with the step scheduling and the poll sleep
+    intercepted; what AreTomo2 would leave on disk (alignment file, tomogram) is written by the test.
+    """
+
+    def _newProtocol(self, tilts, closed=True, makeTomo=False):
+        prot = self.proj.newProtocol(ProtAreTomoAlignRecon, makeTomo=makeTomo, doEstimateCtf=False)
+        prot.inputSetOfTiltSeries.copy(self._tsSet('input', tilts, aligned=True, closed=closed))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def _runAretomoGenerator(self, prot, onPoll=None):
+        """The tsIds the generator scheduled, and whether it closed the outputs."""
+        scheduled, closed = self._runGenerator(prot, protocol_aretomo, 'createOutputStep', 'closeOutputSetStep',
+                                               onPoll=onPoll)
+        return [arg if isinstance(arg, str) else arg.getTsId() for arg, *_ in scheduled], closed
+
+    def _aretomoRan(self, prot, tsId, makeTomo=False):
+        """Leave on disk what AreTomo2 writes for tsId: its alignment file and, if requested, the tomogram."""
+        ts = prot.getTsFromTsId(tsId)
+        tsFn = ts.getFirstEnabledItem().getFileName()
+        extraPrefix = prot._getExtraPath(tsId)
+        os.makedirs(extraPrefix, exist_ok=True)
+        writeAlnFile(ts, tsFn, prot.getAlnFile(tsFn, tsId))
+        if makeTomo:
+            with mrcfile.new(prot.getFilePath(tsFn, extraPrefix, tsId, ext=protocol_aretomo.MRC_EXT), overwrite=True) as mrc:
+                mrc.set_data(np.zeros((8, 16, 16), dtype=np.float32))
+        return ts
+
+    def _published(self, prot, name):
+        output = getattr(prot, name, None)
+        return sorted(item.getTsId() for item in output) if output else []
+
+    def testAlignmentFilesReadAtTheSameTimeStayApart(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 2})
+        alnFiles = []
+        for tsId in ('TS_01', 'TS_02'):
+            ts = self._aretomoRan(prot, tsId)
+            alnFiles.append(prot.getAlnFile(ts.getFirstEnabledItem().getFileName(), tsId))
+
+        first = readAlnFile(alnFiles[0])
+        readAlnFile(alnFiles[1])  # e.g. another tilt series registered by a parallel step
+
+        self.assertEqual(list(first.sections), [0, 1, 2], "The alignment of TS_01 was replaced by the one of TS_02.")
+
+    def testAnEmptyTiltSeriesDoesNotKeepTheRunPolling(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 0})
+
+        scheduled, closed = self._runAretomoGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'])
+        self.assertTrue(closed, "The input is closed and nothing else can be processed: the outputs must be closed.")
+
+    def testContinueProcessesAgainWhatFailedButNotWhatWasPublished(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3, 'TS_03': 3})
+        prot.createOutputTs(self._aretomoRan(prot, 'TS_01'))
+        prot.createOutputFailedTs(prot.getTsFromTsId('TS_02'))
+
+        # What Continue rebuilds: the same run with every in-memory state lost
+        prot.TS_read, prot.failedItems = [], []
+        prot.__dict__.pop('_failedOutputsDropped', None)  # a new execution
+        scheduled, closed = self._runAretomoGenerator(prot)
+
+        self.assertEqual(sorted(scheduled), ['TS_02', 'TS_03'],
+                         "A published tilt series is not processed again; a failed one is.")
+        self.assertIsNone(getattr(prot, 'FailedTiltSeries', None),
+                          "The failed output of the earlier run is dropped: it is made again with what fails now.")
+        self.assertTrue(closed)
+
+    def testContinueRedoesATiltSeriesWhoseTomogramIsMissing(self):
+        prot = self._newProtocol({'TS_01': 3}, makeTomo=True)
+        # The aligned tilt series was published, the tomogram not (e.g. the run stopped in between)
+        prot.makeTomo.set(False)
+        prot.createOutputTs(self._aretomoRan(prot, 'TS_01'))
+        prot.makeTomo.set(True)
+
+        prot.TS_read, prot.failedItems = [], []
+        scheduled, closed = self._runAretomoGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'], "TS_01 has no tomogram yet: it is not done.")
+
+    def testARepeatedOutputStepPublishesEachOutputOnce(self):
+        prot = self._newProtocol({'TS_01': 3}, makeTomo=True)
+        self._aretomoRan(prot, 'TS_01', makeTomo=True)
+        self._runAretomoGenerator(prot)
+        func, args = self.workSteps[0]
+
+        # The step published and is run again (it was not marked as finished before a crash)
+        func(*args)
+        func(*args)
+
+        self.assertEqual((self._published(prot, OUT_TS), self._published(prot, OUT_TOMO)), (['TS_01'], ['TS_01']))
+
+    def testTheStepsRunFromTheirPersistedArguments(self):
+        prot = self._newProtocol({'TS_01': 3})
+        steps = []
+
+        def insert(func, *args, **kwargs):
+            steps.append((func, args))
+            return len(steps)
+
+        with mock.patch.object(prot, '_insertFunctionStep', side_effect=insert), \
+                mock.patch.object(protocol_aretomo.time, 'sleep'):
+            prot.stepsGeneratorStep()
+
+        # Continue only has what each step stored, not the objects it was created with
+        persisted = {func.__name__: json.loads(FunctionStep(func, func.__name__, *args).argsStr.get())
+                     for func, args in steps if func.__name__ != 'closeOutputSetStep'}
+        self.assertEqual(persisted, {name: ['TS_01'] for name in ('convertInputStep', 'runAreTomoStep', 'createOutputStep')})
+
+    def testAFailedRunStopsTheGeneratorWithoutClosingTheOutputs(self):
+        prot = self._newProtocol({'TS_01': 3})
+        prot.setStatus(cons.STATUS_FAILED)
+
+        scheduled, closed = self._runAretomoGenerator(prot)
+
+        self.assertEqual(scheduled, [], "The executor is already joining the generator: it must not schedule more work.")
+        self.assertFalse(closed)
+
+    def testPollingOnlyReadsTheTiltSeriesItHasNotSeen(self):
+        prot = self._newProtocol({'TS_01': 3}, closed=False)
+        patch, read = countReads(prot._getSetOfTiltSeries())
+
+        def produce(polls):
+            if polls == 4:  # TS_02 arrives after a few idle polls and the producer closes
+                self._appendTs('input', {'TS_02': 3})
+
+        with patch:
+            scheduled, closed = self._runAretomoGenerator(prot, onPoll=produce)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'])
+        self.assertTrue(closed)
+        self.assertEqual(sorted(read), [1, 2], "Every poll re-read the whole input instead of only the tilt series not seen yet.")
+
+    def testATiltSeriesVisibleAfterLaterOnesIsStillProcessed(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, closed=False)
+        # TS_01 (id 1) becomes visible only after TS_02 (id 2) was seen
+        patch, read = countReads(prot._getSetOfTiltSeries(), hideOnce=[1])
+
+        def close(polls):
+            if polls == 1:
+                self._appendTs('input', {})
+
+        with patch:
+            scheduled, closed = self._runAretomoGenerator(prot, onPoll=close)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The late tilt series was never processed.")
+        self.assertTrue(closed)
+
+    def testTheInputIsConvertedWithoutAnAlignZFile(self):
+        # No file with the AlignZ of each tilt series: the form leaves the path empty
+        prot = self._newProtocol({'TS_01': 3})
+        prot.alignZfile.set('')
+
+        prot.convertInputStep('TS_01')
+
+        self.assertEqual(prot.failedItems, [], "The input conversion failed without an AlignZ file being asked for.")
+
+    def testAClosedInputIsWaitedForUntilAllItsItemsAreVisible(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        # The producer closed declaring two tilt series, but TS_02 becomes visible two polls later
+        with HiddenItems(prot._getSetOfTiltSeries(), [2]) as hidden:
+            scheduled, closed = self._runAretomoGenerator(prot, onPoll=lambda polls: polls == 2 and hidden.show())
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The output was closed before TS_02 was visible.")
+        self.assertTrue(closed)
+
+    def testAClosedInputThatNeverShowsAllItsItemsFails(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+
+        with HiddenItems(prot._getSetOfTiltSeries(), [2]):
+            with self.assertRaisesRegex(RuntimeError, 'not coming', msg="TS_02 was silently left out."):
+                self._runAretomoGenerator(prot)

@@ -79,6 +79,7 @@ class Plugin(pwem.Plugin):
         MAKEFILE11 = 'makefile11'
         aretomoHome = cls.getVar(ARETOMO_HOME)
         fixedMakeFile = cls.__createFatBinaryMakeFile()
+        cudaHome = os.path.dirname(pwem.Config.CUDA_BIN.rstrip('/'))
         cmd = [
             f'cd .. && rm -rf {aretomoHome} && '
             f'git clone https://github.com/czimaginginstitute/AreTomo2.git {aretomoHome} && '
@@ -86,7 +87,8 @@ class Plugin(pwem.Plugin):
             'git checkout main && '
             f'rm {MAKEFILE11} && '  # remove the original makefile
             f'mv {fixedMakeFile} {join(aretomoHome, MAKEFILE11)} && '  # move the fixed makefile to the installation folder
-            f'make exe -f {MAKEFILE11} && '
+            f'{cls.__findNvccHostCompiler(cudaHome)} && '
+            f'make exe -f {MAKEFILE11} CUDAHOME={cudaHome} NVCC_CCBIN="$NVCC_CCBIN" && '
             f'touch {ARETOMO_INSTALLED}'
         ]
 
@@ -100,6 +102,25 @@ class Plugin(pwem.Plugin):
                         commands = installationCmds,
                         updateCuda = True,
                         default = True)
+
+    @staticmethod
+    def __findNvccHostCompiler(cudaHome: str) -> str:
+        """
+        Shell command setting NVCC_CCBIN to the first g++ that this nvcc compiles with: each CUDA release
+        only accepts host compilers up to a given version, and a too recent one (e.g. the default g++ 13
+        of Ubuntu 24.04 with CUDA 11.8) breaks on the system headers. The probe includes those headers and
+        optimizes, as the real build does. NVCC_CCBIN stays empty when none works.
+        """
+        candidates = ' '.join(['g++'] + [f'g++-{v}' for v in range(14, 8, -1)])
+        probe = 'aretomo_ccbin_probe'
+        return (f'{{ printf "#include <cstdio>\\n#include <cstring>\\nint main(){{return 0;}}\\n" > {probe}.cu && '
+                f'NVCC_CCBIN="" && '
+                f'for cc in {candidates}; do '
+                f'command -v $cc > /dev/null && {cudaHome}/bin/nvcc -ccbin $cc -O2 -c {probe}.cu -o {probe}.o '
+                f'> /dev/null 2>&1 && NVCC_CCBIN=$cc && break; '
+                f'done; '
+                f'rm -f {probe}.cu {probe}.o; '
+                f'echo "Host compiler for nvcc: ${{NVCC_CCBIN:-default g++ (unsupported compiler allowed)}}"; }}')
 
     @classmethod
     def __createFatBinaryMakeFile(cls) -> str:
@@ -285,8 +306,10 @@ class Plugin(pwem.Plugin):
             "# Added -fPIC to generate Position Independent Code\n"
             "CFLAG = -c -g -pthread -m64 -fPIC\n"
             "\n"
-            "# Added --allow-unsupported-compiler to prevent NVCC from failing on Ubuntu 24.04 with modern GCC\n"
-            "NVCC = $(CUDAHOME)/bin/nvcc -std=c++14 --allow-unsupported-compiler\n"
+            "# NVCC_CCBIN is the host compiler this nvcc accepts, found at installation time. Without it,\n"
+            "# --allow-unsupported-compiler is the last resort for a too recent default g++.\n"
+            "NVCC_CCBIN ?=\n"
+            "NVCC = $(CUDAHOME)/bin/nvcc -std=c++14 $(if $(NVCC_CCBIN),-ccbin $(NVCC_CCBIN),--allow-unsupported-compiler)\n"
             "\n"
             "# NVCC flags. \n"
             "# -arch=all-major automatically generates the Fat Binary without manually specifying architectures.\n"

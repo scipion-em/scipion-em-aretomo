@@ -27,7 +27,7 @@
 import os
 import numpy as np
 from dataclasses import dataclass, field
-from typing import List, NamedTuple, Optional, Tuple, Type, Union
+from typing import List, NamedTuple, Optional, Tuple, Union
 
 from pwem.emlib.image import ImageHandler
 
@@ -254,19 +254,18 @@ def alnToXf(aln: AlnData, fillDark: bool = True,
     return out
 
 
-def readAlnFile(alignFn: Union[str, os.PathLike]) -> Type[AretomoAln]:
+def readAlnFile(alignFn: Union[str, os.PathLike]) -> AretomoAln:
     """ Read AreTomo output alignment file (.aln) and populate AretomoAln with
     the aligned (non-dark) rows, in file order, plus their IMOD transforms.
     aln2xf conversion follows AreTomo2's ImodUtil/CSaveXF.cpp (originally after
     https://github.com/brisvag/stemia/blob/main/stemia/aretomo/aln2xf.py).
     """
     aln = parseAlnFile(alignFn)
-    AretomoAln.sections = [g.sec for g in aln.globals]  # SEC
-    AretomoAln.tilt_angles = np.array([g.tilt for g in aln.globals])  # TILT
-    AretomoAln.tilt_axes = np.array([g.rot for g in aln.globals])  # ROT
-    AretomoAln.imod_matrix = alnToXf(aln, fillDark=False, order="file")
-
-    return AretomoAln
+    # A new object per file: tilt series registered in parallel each keep their own alignment
+    return AretomoAln(sections=[g.sec for g in aln.globals],  # SEC
+                      imod_matrix=alnToXf(aln, fillDark=False, order="file"),
+                      tilt_angles=np.array([g.tilt for g in aln.globals]),  # TILT
+                      tilt_axes=np.array([g.rot for g in aln.globals]))  # ROT
 
 
 def writeAlnFile(ts: TiltSeries, tsFn: str, alignFn: Union[str, os.PathLike]):
