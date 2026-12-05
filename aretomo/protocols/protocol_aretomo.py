@@ -30,11 +30,10 @@
 import logging
 import os
 import traceback
-from collections import Counter
 
 import numpy as np
 import time
-from typing import List, Tuple, Union, Optional, Type
+from typing import List, Tuple, Union, Optional
 
 from pwem import ALIGN_2D
 from pyworkflow.protocol import params, STEPS_PARALLEL
@@ -47,6 +46,7 @@ from pwem.objects import Transform, CTFModel
 from pwem.emlib.image import ImageHandler
 from pyworkflow.utils import Message, cyanStr, getExt, createLink, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 from tomo.objects import (Tomogram, TiltSeries, TiltImage,
                           SetOfTomograms, SetOfTiltSeries, SetOfCTFTomoSeries, CTFTomoSeries, CTFTomo)
 
@@ -73,7 +73,7 @@ GEN_FOR_WARP = 2
 SAVE_LOCAL_ALI = 3
 
 
-class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
+class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase, TomoStreamingBase):
     """ Protocol for fiducial-free alignment and reconstruction for tomography available in streaming. """
     _label = 'tilt-series align and reconstruct'
     _devStatus = PROD
@@ -344,14 +344,39 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
         self.readingOutput()
         outputsToCheck = self._getOutputsToCheck()
 
+        cursor = TsInputCursor()
         while True:
+            if self._streamingMustStop():
+                logger.info(redStr('The run is over, no more tilt series will be processed.'))
+                break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inTsSet.isStreamOpen()
             with self._lock:
-                listTSInput = set(inTsSet.getTSIds())
+                self._refreshEmptyPendingTs(inTsSet, cursor)
+                # Closed and complete: everything the producer declares has been seen
+                inputComplete = self._discoverTs(inTsSet, cursor, set(self.TS_read), inputClosed)
 
-            # In the if statement below, Counter is used because in the tsId comparison the order doesn’t matter
-            # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
-            # ['ts_a', 'ts_b'] != ['ts_b', 'ts_a'], but they are the same with Counter.
-            if not inTsSet.isStreamOpen() and Counter(self.TS_read) == Counter(listTSInput):
+            # Pending until it has tilt images
+            for tsId in sorted(tsId for tsId, (_, size) in cursor.pending.items() if size > 0):
+                del cursor.pending[tsId]
+                # Only persistable arguments: Continue rebuilds the steps from them
+                convertInput = self._insertFunctionStep(self.convertInputStep, tsId,
+                                                        prerequisites=[],
+                                                        needsGPU=False)
+                runAreTomo = self._insertFunctionStep(self.runAreTomoStep, tsId,
+                                                      prerequisites=[convertInput],
+                                                      needsGPU=True)
+                createOutputS = self._insertFunctionStep(self.createOutputStep, tsId,
+                                                         prerequisites=[runAreTomo],
+                                                         needsGPU=False)
+                closeSetStepDeps.append(createOutputS)
+                logger.info(cyanStr(f"Steps created for TS_ID: {tsId}"))
+                self.TS_read.append(tsId)
+
+            if inputComplete:
+                # What is left has no tilt images to process
+                if cursor.pending:
+                    logger.info(cyanStr(f'Tilt series without tilt images: {sorted(cursor.pending)}'))
                 logger.info(cyanStr('Input set closed, all items processed\n'))
                 self._insertFunctionStep(self.closeOutputSetStep,
                                          outputsToCheck,
@@ -359,33 +384,15 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
                                          needsGPU=False)
                 break
 
-            nonProcessedTsIds = listTSInput - set(self.TS_read)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                    convertInput = self._insertFunctionStep(self.convertInputStep, ts,
-                                                            prerequisites=[],
-                                                            needsGPU=False)
-                    runAreTomo = self._insertFunctionStep(self.runAreTomoStep, ts,
-                                                          prerequisites=[convertInput],
-                                                          needsGPU=True)
-                    createOutputS = self._insertFunctionStep(self.createOutputStep, ts,
-                                                             prerequisites=[runAreTomo],
-                                                             needsGPU=False)
-                    closeSetStepDeps.append(createOutputS)
-                    logger.info(cyanStr(f"Steps created for TS_ID: {tsId}"))
-                    self.TS_read.append(tsId)
-
             time.sleep(10)
             if inTsSet.isStreamOpen():
                 with self._lock:
                     inTsSet.loadAllProperties() # refresh status for the streaming
 
     # --------------------------- STEPS functions -----------------------------
-    def convertInputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def convertInputStep(self, tsId: str):
         try:
+            ts = self._getInputTs(tsId)
             logger.info(cyanStr(f'tsId = {tsId} ------- converting the inputs...'))
             firstItem = ts.getFirstEnabledItem()
             presentAcqOrders = ts.getTsPresentAcqOrders()
@@ -423,22 +430,24 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
                                    presentAcqOrders=presentAcqOrders,
                                    includeDose=self.doDW.get())
     
-                if self.alignZfile.hasValue():
-                    alignZfile = self.alignZfile.get()
-                    if os.path.exists(alignZfile):
-                        self.perTsAlignZ = self.readThicknessFile(alignZfile)
+                # An empty path means no AlignZ file was asked for
+                alignZfile = self.alignZfile.get()
+                if alignZfile:
+                    if not os.path.exists(alignZfile):
+                        raise FileNotFoundError(f'The AlignZ file {alignZfile} does not exist.')
+                    self.perTsAlignZ = self.readThicknessFile(alignZfile)
                         
         except Exception as e:
             self.failedItems.append(tsId)
             logger.error(redStr(f'tsId = {tsId} -> input conversion failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def runAreTomoStep(self, ts: TiltSeries):
+    def runAreTomoStep(self, tsId: str):
         """ Call AreTomo with the appropriate parameters. """
-        tsId = ts.getTsId()
         if tsId not in self.failedItems:
             logger.info(cyanStr(f'tsId ={tsId}------- running AreTomo...'))
             try:
+                ts = self._getInputTs(tsId)
                 firstItem = ts.getFirstEnabledItem()
                 tsFn = firstItem.getFileName()
                 program = Plugin.getProgram()
@@ -465,8 +474,8 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
                                     f'with the exception -> {e}'))
                 logger.error(traceback.format_exc())
 
-    def createOutputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def createOutputStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         if tsId in self.failedItems:
             self.createOutputFailedTs(ts)
         else:
@@ -495,8 +504,8 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
             finalIndsAliDict = {}  # {indexInOrigTs: matching line index in aln (AretomoAln.sections.index(secNum))}
             for newInd, origInd in indexDict.items():
                 secNum = newInd - 1  # Indices begin in 1, sects in 0
-                if secNum in AretomoAln.sections:
-                    finalIndsAliDict[origInd] = AretomoAln.sections.index(secNum)
+                if secNum in aretomoAln.sections:
+                    finalIndsAliDict[origInd] = aretomoAln.sections.index(secNum)
 
             self._registerOutput(ts, aretomoAln, finalIndsAliDict)
 
@@ -506,7 +515,7 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
             logger.error(traceback.format_exc())
 
     @retry_on_sqlite_lock(log=logger)
-    def _registerOutput(self, ts: TiltSeries, aretomoAln: Type[AretomoAln], finalIndsAliDict: dict):
+    def _registerOutput(self, ts: TiltSeries, aretomoAln: AretomoAln, finalIndsAliDict: dict):
         tsId = ts.getTsId()
         firstItem = ts.getFirstEnabledItem()
         tsFn = firstItem.getFileName()
@@ -533,6 +542,10 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
                 #
                 # Hence, the output tilt angles will be checked before storing the corresponding outputs
                 tomoFileName = self.getFilePath(tsFn, extraPrefix, tsId, ext=MRC_EXT)
+            if self.makeTomo and tsId in self._getOutputTsIds(OUT_TOMO):
+                # Published by a previous execution of this step, e.g. before a Continue
+                logger.info(cyanStr(f'tsId = {tsId} -> tomogram already in the output, skipping it.'))
+            elif self.makeTomo:
                 tomoDims = self._getOutputDim(tomoFileName)
                 if np.any(np.array(tomoDims) == len(ts)):
                     msg = 'tsId = %s. Generated tomogram dims = %s' % (tsId, str(tomoDims))
@@ -563,14 +576,12 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
 
             # Save original TS stack with new alignment,
             # unless making a tomo from pre-aligned TS
-            if not (self.makeTomo and self.skipAlign):
-                outputSetOfTiltSeries = self.getOutputSetOfTiltSeries(OUT_TS)
-                newTs = TiltSeries()
-                newTs.copyInfo(ts)
-                newTs.setSamplingRate(self._getInputSampling())
-                newTs.setAlignment2D()
-                outputSetOfTiltSeries.append(newTs)
-
+            if not (self.makeTomo and self.skipAlign) and tsId in self._getOutputTsIds(OUT_TS):
+                # Published by a previous execution of this step, e.g. before a Continue
+                logger.info(cyanStr(f'tsId = {tsId} -> tilt series already in the output, skipping it.'))
+            elif not (self.makeTomo and self.skipAlign):
+                # Every tilt image is built before anything is published
+                newTis = []
                 for i, tiltImage in enumerate(ts.iterItems(orderBy=TiltImage.INDEX_FIELD)):
                     newTi = tiltImage.clone()
                     newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
@@ -594,6 +605,15 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
 
                     newTi.setTransform(transform)
                     newTi.setSamplingRate(self._getInputSampling())
+                    newTis.append(newTi)
+
+                outputSetOfTiltSeries = self.getOutputSetOfTiltSeries(OUT_TS)
+                newTs = TiltSeries()
+                newTs.copyInfo(ts)
+                newTs.setSamplingRate(self._getInputSampling())
+                newTs.setAlignment2D()
+                outputSetOfTiltSeries.append(newTs)
+                for newTi in newTis:
                     newTs.append(newTi)
 
                 # update tilt axis angle for TS with the first value only
@@ -649,6 +669,10 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
             with self._lock:
                 inTsSet = self._getSetOfTiltSeries()
                 outTsSet = self.getOutputFailedSetOfTiltSeries(inTsSet)
+                if len(outTsSet) and tsId in outTsSet.getTSIds():
+                    # Published by a previous execution of this step, e.g. before a Continue
+                    logger.info(cyanStr(f'tsId = {tsId} -> already in the failed output, skipping it.'))
+                    return
                 newTs = TiltSeries()
                 newTs.copyInfo(ts)
                 outTsSet.append(newTs)
@@ -821,30 +845,43 @@ class ProtAreTomoAlignRecon(EMProtocol, ProtStreamingBase):
         return param
 
     def readingOutput(self) -> None:
-        if self.skipAlign.get():
-            self.__readingOutPutTomos()
-        else:
-            self.__readingOutPutTsSet()
+        """ The outputs are the durable record of what is done, so Continue does not process it again: a tilt series
+        is done when it is in every output this run produces. A run stopped between the registration of the
+        aligned tilt series and of its tomogram processes that tilt series again.
 
-
-    def __readingOutPutTomos(self) -> None:
-        outTomoSet = getattr(self, OUT_TOMO, None)
-        if outTomoSet:
-            for ts in outTomoSet:
-                self.TS_read.append(ts.getTsId())
+        What failed before is not done: Continue processes it again. The failed output is dropped here and made
+        again with whatever fails this time, so it never lists a tilt series processed well since. """
+        failedTsSet = getattr(self, FAILED_TS, None)
+        # Once per execution: what fails in this one stays listed
+        if failedTsSet is not None and not getattr(self, '_failedOutputsDropped', False):
+            logger.info(cyanStr(f'{FAILED_TS}: processing again what failed before'))
+            self.deleteOutput(failedTsSet)
+        self._failedOutputsDropped = True
+        doneTsIds = None
+        for outputName in self._getDoneOutputs():
+            tsIds = self._getOutputTsIds(outputName)
+            doneTsIds = tsIds if doneTsIds is None else doneTsIds & tsIds
+        self.TS_read.extend(sorted(doneTsIds or set()))
+        if self.TS_read:
             logger.info(cyanStr(f'TsIds processed: {self.TS_read}'))
         else:
             logger.info(cyanStr('No tilt-series have been processed yet'))
 
-    def __readingOutPutTsSet(self) -> None:
-        outTsSet = getattr(self, OUT_TS, None)
-        if outTsSet:
-            for ts in outTsSet:
-                self.TS_read.append(ts.getTsId())
-            logger.info(cyanStr(f'TsIds processed: {self.TS_read}'))
-        else:
-            logger.info(cyanStr('No tilt-series have been processed yet'))
+    def _getDoneOutputs(self) -> List[str]:
+        """ The outputs every successfully processed tilt series ends in. """
+        outputs = []
+        if not (self.makeTomo and self.skipAlign):
+            outputs.append(OUT_TS)
+        if self.makeTomo:
+            outputs.append(OUT_TOMO)
+        return outputs
 
+    def _getOutputTsIds(self, outputName: str) -> set:
+        output = getattr(self, outputName, None)
+        return set(output.getTSIds()) if output else set()
+
+    def _getInputTs(self, tsId: str) -> TiltSeries:
+        return self.getTsFromTsId(tsId).clone()
 
     @staticmethod
     def readThicknessFile(filePath: os.PathLike):
